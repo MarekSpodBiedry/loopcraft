@@ -47,7 +47,9 @@ fn is_safe(name: &str) -> bool {
 /// entries are skipped. Compressed or encrypted entries, unsafe names, bad checksums and anything
 /// pointing outside the file are errors.
 pub fn read(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, Error> {
-    let limits = craft_zip::Limits { max_entries: 65_535, max_total_bytes: u64::MAX };
+    // Stored entries cannot expand past the archive itself, so its size bounds every entry and their total.
+    let max_bytes = bytes.len() as u64;
+    let limits = craft_zip::Limits { max_entries: 65_535, max_total_bytes: max_bytes };
     let mut archive = CraftZipArchive::open(bytes, limits).map_err(|e| Error::Zip(e.to_string()))?;
 
     // Collect names first (two passes: validate, then read).
@@ -66,8 +68,11 @@ pub fn read(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, Error> {
 
     let mut entries = Vec::new();
     for name in names {
-        // Read the full entry content. Stored entries have no compression, so declared == actual size.
-        let data = archive.read(&name, u64::MAX).map_err(|e| Error::Zip(e.to_string()))?;
+        if archive.is_stored(&name) != Some(true) {
+            return Err(Error::Zip(format!("cannot read the ZIP file: the entry '{name}' is compressed")));
+        }
+        // Stored entries have no compression, so declared == actual size.
+        let data = archive.read(&name, max_bytes).map_err(|e| Error::Zip(e.to_string()))?;
         if let Some(data) = data {
             entries.push((name, data));
         }
@@ -152,6 +157,14 @@ mod tests {
             bad[at] ^= 0xFF;
             let _ = read(&bad);
         }
+    }
+
+    #[test]
+    fn compressed_entries_are_rejected() {
+        let mut writer = CraftZipWriter::new();
+        writer.add("a.wav", &[0u8; 4096], Compression::Deflated).unwrap();
+        let zip = writer.finish().unwrap();
+        assert!(read(&zip).is_err());
     }
 
     #[test]
